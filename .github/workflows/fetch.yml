@@ -1,0 +1,1152 @@
+name: gh-jobs
+
+run-name: gh-job-${{ inputs.job_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "Job id (used to match the run and the artifact)"
+        required: true
+        type: string
+      target_url:
+        description: "URL to fetch"
+        required: true
+        type: string
+      job_mode:
+        description: "page = מבנה+טקסט של עמוד, file = הורדת קובץ בודד, mirror = עמוד + נכסים, gdrive = תיקייה/קובץ מ-Google Drive, youtube = הורדת יוטיוב דרך yt-dlp עם PO Token"
+        required: true
+        default: page
+        type: choice
+        options:
+          - page
+          - file
+          - mirror
+          - gdrive
+          - youtube
+      target_urls:
+        description: "רשימת קישורים להורדה, מופרדים בפסיק או בשורה חדשה (אופציונלי - אם ריק, ישתמש ב-target_url הבודד)"
+        required: false
+        default: ""
+        type: string
+      max_file_mb:
+        description: "Ceiling for a single download, in MB. The runner's free disk and the account's artifact quota bite first; this just fails fast."
+        required: false
+        default: "2000"
+        type: string
+      byte_start:
+        description: "Start byte (inclusive) for a ranged part download. Empty = whole file."
+        required: false
+        default: ""
+        type: string
+      byte_end:
+        description: "End byte (inclusive) for a ranged part download. Empty = till end."
+        required: false
+        default: ""
+        type: string
+      part_index:
+        description: "Part number within a chunked job. Empty = single file."
+        required: false
+        default: ""
+        type: string
+      part_name:
+        description: "Filename to save the part as inside output/. Empty = auto."
+        required: false
+        default: ""
+        type: string
+      publish_release:
+        description: "Publish as GitHub Release instead of artifact (true/false)"
+        required: false
+        default: "true"
+        type: string
+      release_name:
+        description: "Release name/tag (optional, auto-generated from job_id if empty)"
+        required: false
+        default: ""
+        type: string
+      youtube_cookies:
+        description: "YouTube cookies in Netscape format (optional, overrides YOUTUBE_COOKIES secret)"
+        required: false
+        default: ""
+        type: string
+      kan_proxy_url:
+        description: "פרוקסי ישראלי להורדות מכאן 11 ומאקו, בפורמט http://admin:סיסמה@IP:פורט (אופציונלי)"
+        required: false
+        default: ""
+        type: string
+
+      use_israeli_proxy:
+        description: "אם מסומן — יעביר את כל ההורדות דרך הפרוקסי הישראלי (כולל יוטיוב להורדת הוידאו עצמה, לא לשרת ה-PO Token)"
+        required: false
+        default: "false"
+        type: string
+
+      keep_youtube_components:
+        description: "אם מסומן — לא יימחקו רכיבי יוטיוב (שרת PO Token, yt-dlp, pip cache) בין משימות, כדי לחסוך זמן התקנה מחדש. ניקוי מלא של גיטהאב עדיין יבוצע."
+        required: false
+        default: "false"
+        type: string
+      po_token_wait_seconds:
+        description: "כמה שניות לחכות להפעלת שרת PO Token לפני שמוותרים (ברירת מחדל 30 שניות)"
+        required: false
+        default: "30"
+        type: string
+      job_timeout_minutes:
+        description: "זמן מירבי למשימה בדקות (ברירת מחדל 15, מקסימום מומלץ 360)"
+        required: false
+        default: "15"
+        type: string
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: gh-jobs-${{ inputs.job_id }}
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      TARGET_URL: ${{ inputs.target_url }}
+      JOB_MODE: ${{ inputs.job_mode }}
+      JOB_ID: ${{ inputs.job_id }}
+      USER_AGENT: gh-jobs/1.0 (+https://github.com/TEPRM/gh-jobs)
+      MAX_ASSET_BYTES: "20000000"
+      MAX_FILE_MB: ${{ inputs.max_file_mb }}
+      COMPRESSION_LEVEL: "0"
+      BYTE_START: ${{ inputs.byte_start }}
+      BYTE_END: ${{ inputs.byte_end }}
+      PART_INDEX: ${{ inputs.part_index }}
+      PART_NAME: ${{ inputs.part_name }}
+      PUBLISH_RELEASE: ${{ inputs.publish_release }}
+      RELEASE_NAME: ${{ inputs.release_name }}
+      # Use youtube_cookies input if provided, otherwise fall back to secret
+      YOUTUBE_COOKIES: ${{ inputs.youtube_cookies != '' && inputs.youtube_cookies || secrets.YOUTUBE_COOKIES }}
+      KAN_PROXY_URL: ${{ inputs.kan_proxy_url != '' && inputs.kan_proxy_url || secrets.KAN_PROXY_URL }}
+      TARGET_URLS: ${{ inputs.target_urls }}
+      USE_ISRAELI_PROXY: ${{ inputs.use_israeli_proxy != '' && inputs.use_israeli_proxy || 'false' }}
+      KEEP_YOUTUBE_COMPONENTS: ${{ inputs.keep_youtube_components != '' && inputs.keep_youtube_components || 'false' }}
+      PO_TOKEN_WAIT_SECONDS: ${{ inputs.po_token_wait_seconds != '' && inputs.po_token_wait_seconds || '30' }}
+      JOB_TIMEOUT_MINUTES: ${{ inputs.job_timeout_minutes != '' && inputs.job_timeout_minutes || '15' }}
+
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js for PO Token service (YouTube mode only)
+        if: ${{ inputs.job_mode == 'youtube' }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install PO Token provider (YouTube mode only)
+        if: ${{ inputs.job_mode == 'youtube' }}
+        run: |
+          mkdir -p /tmp/bgutil
+          cd /tmp/bgutil
+          curl -fsSL "https://codeload.github.com/Brainicism/bgutil-ytdlp-pot-provider/tar.gz/refs/tags/2.0.0" | tar -xz
+          mv bgutil-ytdlp-pot-provider-2.0.0 server
+          cd server
+          npm ci
+          npx tsc
+          npm prune --omit=dev
+          echo "PO Token provider installed"
+
+      - name: Start PO Token service in background (YouTube mode only)
+        if: ${{ inputs.job_mode == 'youtube' }}
+        run: |
+          node /tmp/bgutil/server/build/main.js --port 4416 &
+          echo "PO_TOKEN_SERVICE_PID=$!" >> $GITHUB_ENV
+          # ממתין קצת שהשירות יעלה
+          WAIT_SECS=${PO_TOKEN_WAIT_SECONDS:-30}
+          for i in $(seq 1 "$WAIT_SECS"); do
+            if curl -sf "http://127.0.0.1:4416/ping" >/dev/null 2>&1; then
+              echo "שירות ה-PO Token עלה בהצלחה אחרי $i שניות"
+              break
+            fi
+            if [ "$i" -eq "$WAIT_SECS" ]; then
+              echo "אזהרה: שרת ה-PO Token לא עלה תוך $WAIT_SECS שניות — נמשיך בלעדיו"
+            fi
+            sleep 1
+          done
+
+      - name: Install ffmpeg (only for YouTube mode)
+        if: ${{ inputs.job_mode == 'youtube' }}
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
+      - name: Restore pip cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: a1-linux-v1
+          restore-keys: |
+            a1-linux-
+
+      - name: Install dependencies (page/mirror/file/gdrive)
+        if: ${{ inputs.job_mode == 'page' || inputs.job_mode == 'mirror' || inputs.job_mode == 'file' || inputs.job_mode == 'gdrive' }}
+        run: python -m pip install --quiet --upgrade pip requests beautifulsoup4 lxml gdown
+
+      - name: Install dependencies (youtube - needs yt-dlp + bgutil POT provider plugin)
+        if: ${{ inputs.job_mode == 'youtube' }}
+        run: python -m pip install --quiet --upgrade pip requests beautifulsoup4 lxml gdown yt-dlp bgutil-ytdlp-pot-provider
+
+      - name: YouTube diagnostics (before fetch)
+        if: ${{ inputs.job_mode == 'youtube' }}
+        run: |
+          echo "=== yt-dlp version ==="
+          python -m yt_dlp --version 2>&1 || true
+          echo "=== bgutil POT provider plugin ==="
+          python -c "import yt_dlp_plugins.extractor.getpot_bgutil_http; print('bgutil HTTP plugin: OK')" 2>&1 || python -c "import yt_dlp_plugins.extractor.getpot_bgutil_script; print('bgutil script plugin: OK')" 2>&1 || echo "bgutil plugin: NOT FOUND"
+          echo "=== PO Token service status ==="
+          curl -sf "http://127.0.0.1:4416/ping" 2>&1 && echo "" || echo "PO Token service: NOT REACHABLE"
+          echo "=== test PO token generation ==="
+          curl -sf -X POST "http://127.0.0.1:4416/get_pot" -H "Content-Type: application/json" -d '{"content_binding":"test","proxy":""}' 2>&1 | head -c 500 || echo "PO token generation: FAILED"
+          echo ""
+
+      - name: Fetch
+        run: |
+          cat > fetch_job.py <<'PYEOF'
+          import json
+          import os
+          import re
+          import sys
+          import urllib.request
+          import traceback
+          from datetime import datetime, timezone
+          from pathlib import Path
+          from urllib.parse import urljoin, urlparse
+          from urllib.robotparser import RobotFileParser
+
+          import requests
+          from bs4 import BeautifulSoup
+
+          RAW_URLS = os.environ.get("TARGET_URLS", "").strip()
+          SINGLE_URL = os.environ.get("TARGET_URL", "").strip()
+
+          if RAW_URLS:
+              urls = [u.strip() for u in re.split(r"[,;\s]+", RAW_URLS) if u.strip()]
+          elif SINGLE_URL:
+              urls = [SINGLE_URL]
+          else:
+              urls = []
+
+          MODE = os.environ.get("JOB_MODE", "page")
+          JOB_ID = os.environ.get("JOB_ID", "unknown")
+
+          if MODE == "ytdlapi":
+              print("ERROR: מצב ytdlapi הושבת. השתמש ב-youtube עבור הורדות יוטיוב.", flush=True)
+              sys.exit(1)
+
+          UA = os.environ.get("USER_AGENT", "gh-jobs/1.0")
+          MAX_ASSET_BYTES = int(os.environ.get("MAX_ASSET_BYTES", "20000000"))
+          MAX_FILE_BYTES = int(float(os.environ.get("MAX_FILE_MB", "2000")) * 1000000)
+          MAX_PAGE_BYTES = int(os.environ.get("MAX_PAGE_BYTES", "52428800"))
+          GDRIVE_CLIENT_ID = os.environ.get("GDRIVE_CLIENT_ID", "")
+          GDRIVE_CLIENT_SECRET = os.environ.get("GDRIVE_CLIENT_SECRET", "")
+          YOUTUBE_COOKIES = os.environ.get("YOUTUBE_COOKIES", "").strip()
+          KAN_PROXY_URL = os.environ.get("KAN_PROXY_URL", "").strip()
+          USE_ISRAELI_PROXY = os.environ.get("USE_ISRAELI_PROXY", "false").strip().lower() == "true"
+          PO_TOKEN_URL = os.environ.get("PO_TOKEN_URL", "http://127.0.0.1:4416/token").strip()
+          BYTE_START = os.environ.get("BYTE_START", "").strip()
+          BYTE_END = os.environ.get("BYTE_END", "").strip()
+          PART_INDEX = os.environ.get("PART_INDEX", "").strip()
+          PART_NAME = os.environ.get("PART_NAME", "").strip()
+          PUBLISH_RELEASE = os.environ.get("PUBLISH_RELEASE", "true").lower() == "true"
+          RELEASE_NAME = os.environ.get("RELEASE_NAME", "").strip()
+
+          OUT = Path("output")
+          OUT.mkdir(parents=True, exist_ok=True)
+          CHUNK = 1024 * 1024
+
+          def gib(n):
+              return "{:.2f} GiB".format(n / 1073741824)
+
+          def log(*parts):
+              print(*parts, flush=True)
+
+          def manifest(payload):
+              (OUT / "_manifest.json").write_text(
+                  json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+          def bail(error, **extra):
+              log("ERROR:", error)
+              extra.pop("error", None)
+              manifest(dict({"job_id": JOB_ID, "url": SINGLE_URL, "mode": MODE,
+                             "error": error}, **extra))
+              sys.exit(1)
+
+          def robots_verdict(url):
+              parsed = urlparse(url)
+              parser = RobotFileParser()
+              parser.set_url("{}://{}/robots.txt".format(parsed.scheme, parsed.netloc))
+              try:
+                  parser.read()
+              except Exception as exc:
+                  log("[robots] unreadable ({}), continuing".format(exc))
+                  return None
+              allowed = parser.can_fetch(UA, url)
+              log("[robots] {} disallows this path: {}".format(parser.url, "yes" if not allowed else "no"))
+              return allowed
+
+          def safe_name(name):
+              name = re.sub(r"[^A-Za-z0-9._-]", "_", name)
+              return name or "file"
+
+          log("job:", JOB_ID, "mode:", MODE)
+          log("urls count:", len(urls))
+          log("publish_release:", PUBLISH_RELEASE)
+
+          if not urls:
+              bail("no URLs provided. Set TARGET_URL or TARGET_URLS.", mode=MODE)
+
+          # ============================================================
+          # פונקציית הורדת YouTube ל-URL יחיד
+          # ============================================================
+          def download_youtube_one(target_url):
+              try:
+                  import yt_dlp
+                  import urllib.parse
+                  import zipfile
+                  import tempfile
+
+                  log("[youtube] starting YouTube mode for:", target_url)
+
+                  video_id = None
+                  parsed = urllib.parse.urlparse(target_url)
+                  if parsed.hostname in ("youtu.be",):
+                      video_id = parsed.path.lstrip("/")
+                  elif parsed.hostname in ("www.youtube.com", "youtube.com", "m.youtube.com"):
+                      qs = urllib.parse.parse_qs(parsed.query)
+                      video_id = qs.get("v", [None])[0]
+                  log("[youtube] video_id:", video_id)
+
+                  # ה-PO Token נלקח אוטומטית על ידי תוסף bgutil של yt-dlp
+                  # שפונה לשרת המקומי ב-http://127.0.0.1:4416/get_pot.
+                  # השרת מופעל בשלב הקודם (bgutil-ytdlp-pot-provider).
+                  log("[po-token] משתמש בתוסף bgutil של yt-dlp ל-PO Token אוטומטי")
+
+                  base_ydl_opts = {
+                      "format": "bestvideo+bestaudio/best",
+                      "merge_output_format": "mp4",
+                      "outtmpl": str(OUT / "%(title)s.%(ext)s"),
+                      "quiet": False,
+                      "no_warnings": False,
+                      "ignoreerrors": False,
+                      "retries": 3,
+                      "fragment_retries": 3,
+                      "extractor_retries": 3,
+                      "user_agent": UA,
+                      "http_headers": {"Accept-Language": "en-US,en;q=0.9"},
+                      "postprocessors": [
+                          {"key": "FFmpegMetadata"},
+                          {"key": "EmbedThumbnail"},
+                      ],
+                  }
+
+                  # פרוקסי ישראלי להורדת הוידאו מיוטיוב (לא לשרת ה-PO Token)
+                  if USE_ISRAELI_PROXY and KAN_PROXY_URL:
+                      base_ydl_opts["proxy"] = KAN_PROXY_URL
+                      log("[youtube] משתמש בפרוקסי ישראלי להורדת הוידאו")
+
+                  if YOUTUBE_COOKIES:
+                      cookie_file = tempfile.NamedTemporaryFile(mode='w', suffix='.txt', delete=False)
+                      cookie_file.write(YOUTUBE_COOKIES)
+                      cookie_file.close()
+                      base_ydl_opts["cookiefile"] = cookie_file.name
+                      log("[youtube] using cookies from YOUTUBE_COOKIES secret")
+
+                  download_success = False
+                  last_error = None
+
+                  INVIDIOUS_API_INSTANCES = [
+                      "https://yewtu.be",
+                      "https://inv.nadeko.net",
+                      "https://inv.riverside.rocks",
+                      "https://invidious.snopyta.org",
+                      "https://inv.tux.pizza",
+                  ]
+                  PIPED_API_INSTANCES = [
+                      "https://piped.kavin.rocks",
+                      "https://piped-api.garudalinux.org",
+                      "https://piped.mha.fi",
+                  ]
+
+                  # ניסיון דרך Invidious API
+                  for instance in INVIDIOUS_API_INSTANCES:
+                      if download_success:
+                          break
+                      try:
+                          api_url = "{}/api/v1/videos/{}".format(instance, video_id)
+                          log("[youtube] trying Invidious API:", api_url)
+                          response = requests.get(api_url, headers={"User-Agent": UA}, timeout=30)
+                          if response.status_code == 200:
+                              data = response.json()
+                              formats = data.get("adaptiveFormats", [])
+                              if formats:
+                                  video_formats = [f for f in formats if f.get("type", "").startswith("video")]
+                                  audio_formats = [f for f in formats if f.get("type", "").startswith("audio")]
+                                  if video_formats and audio_formats:
+                                      best_video = max(video_formats, key=lambda f: f.get("bitrate", 0))
+                                      best_audio = max(audio_formats, key=lambda f: f.get("bitrate", 0))
+                                      video_url = best_video.get("url")
+                                      audio_url = best_audio.get("url")
+                                      if video_url and audio_url:
+                                          log("[youtube] Got streams from {}: video={}, audio={}".format(
+                                              instance, best_video.get("qualityLabel"), best_audio.get("bitrate")))
+                                          ydl_opts = base_ydl_opts.copy()
+                                          ydl_opts["force_generic_extractor"] = True
+                                          with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                                              ydl.download([video_url])
+                                          with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                                              ydl.download([audio_url])
+                                          log("[youtube] download completed via Invidious API:", instance)
+                                          download_success = True
+                                          break
+                      except Exception as exc:
+                          last_error = exc
+                          log("[youtube] Invidious API {} failed: {}".format(instance, exc))
+                          continue
+
+                  # ניסיון דרך Piped API
+                  if not download_success:
+                      for instance in PIPED_API_INSTANCES:
+                          if download_success:
+                              break
+                          try:
+                              api_url = "{}/streams/{}".format(instance, video_id)
+                              log("[youtube] trying Piped API:", api_url)
+                              response = requests.get(api_url, headers={"User-Agent": UA}, timeout=30)
+                              if response.status_code == 200:
+                                  data = response.json()
+                                  streams = data.get("streams", [])
+                                  if streams:
+                                      best_stream = max(streams, key=lambda s: s.get("quality", ""))
+                                      stream_url = best_stream.get("url")
+                                      if stream_url:
+                                          log("[youtube] Got stream from Piped {}: {}".format(instance, best_stream.get("quality")))
+                                          ydl_opts = base_ydl_opts.copy()
+                                          ydl_opts["force_generic_extractor"] = True
+                                          with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                                              ydl.download([stream_url])
+                                          log("[youtube] download completed via Piped API:", instance)
+                                          download_success = True
+                                          break
+                          except Exception as exc:
+                              last_error = exc
+                              log("[youtube] Piped API {} failed: {}".format(instance, exc))
+                              continue
+
+                  # ניסיון דרך Invidious Watch
+                  if not download_success:
+                      INVIDIOUS_WATCH_INSTANCES = [
+                          "https://yewtu.be",
+                          "https://inv.nadeko.net",
+                          "https://inv.riverside.rocks",
+                          "https://invidious.snopyta.org",
+                          "https://inv.tux.pizza",
+                      ]
+                      for instance in INVIDIOUS_WATCH_INSTANCES:
+                          if download_success:
+                              break
+                          try:
+                              invidious_url = "{}/watch?v={}".format(instance, video_id)
+                              log("[youtube] trying Invidious watch:", invidious_url)
+                              ydl_opts = base_ydl_opts.copy()
+                              ydl_opts["force_generic_extractor"] = True
+                              with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                                  info = ydl.extract_info(invidious_url, download=False)
+                                  title = info.get("title", "video")
+                                  duration = info.get("duration", 0)
+                                  log("[youtube] title:", title, "duration:", duration, "s")
+                                  ydl.download([invidious_url])
+                              log("[youtube] download completed via:", instance)
+                              download_success = True
+                              break
+                          except Exception as exc:
+                              last_error = exc
+                              log("[youtube] Invidious {} failed: {}".format(instance, exc))
+                              continue
+
+                  # ניסיון עם yt-dlp ישיר דרך מגוון לקוחות
+                  if not download_success:
+                      player_clients = [
+                          ("android", "Android client"),
+                          ("tv", "TV client"),
+                          ("web", "Web client"),
+                      ]
+                      for client_name, client_desc in player_clients:
+                          if download_success:
+                              break
+                          try:
+                              log("[youtube] trying with {}...".format(client_desc))
+                              ydl_opts = base_ydl_opts.copy()
+                              ydl_opts["extractor_args"] = {
+                                  "youtube": {
+                                      "player_client": [client_name],
+                                      "player_skip": ["configs", "webpage"],
+                                  }
+                              }
+                              with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                                  info = ydl.extract_info(target_url, download=False)
+                                  title = info.get("title", "video")
+                                  duration = info.get("duration", 0)
+                                  log("[youtube] title:", title, "duration:", duration, "s")
+                                  ydl.download([target_url])
+                              log("[youtube] download completed with {} client".format(client_name))
+                              download_success = True
+                              break
+                          except Exception as exc:
+                              last_error = exc
+                              log("[youtube] {} client failed: {}".format(client_name, exc))
+                              continue
+
+                  if not download_success:
+                      try:
+                          log("[youtube] Phase 3: trying with Chrome cookies...")
+                          ydl_opts = base_ydl_opts.copy()
+                          ydl_opts["cookies_from_browser"] = ("chrome",)
+                          ydl_opts["extractor_args"] = {
+                              "youtube": {
+                                  "player_client": ["android", "web"],
+                                  "player_skip": ["configs", "webpage"],
+                              }
+                          }
+                          with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                              info = ydl.extract_info(target_url, download=False)
+                              title = info.get("title", "video")
+                              duration = info.get("duration", 0)
+                              log("[youtube] title:", title, "duration:", duration, "s")
+                              ydl.download([target_url])
+                          log("[youtube] download completed with Chrome cookies")
+                          download_success = True
+                      except Exception as exc:
+                          last_error = exc
+                          log("[youtube] Chrome cookies also failed: {}".format(exc))
+
+                  if not download_success:
+                      return False, None, "yt-dlp failed with all methods: {}".format(last_error)
+
+                  # איתור הקובץ שהורד
+                  files = sorted(p for p in OUT.iterdir() if p.is_file() and p.name != "_manifest.json")
+                  if not files:
+                      return False, None, "yt-dlp downloaded nothing"
+
+                  video_file = files[0]
+                  original_name = video_file.name
+                  file_size = video_file.stat().st_size
+                  log("[youtube] downloaded:", original_name, gib(file_size))
+
+                  knl_name = Path(original_name).stem + ".KNL"
+                  knl_path = OUT / knl_name
+                  video_file.rename(knl_path)
+
+                  zip_name = Path(original_name).stem + ".zip"
+                  zip_path = OUT / zip_name
+                  with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+                      zf.write(knl_path, knl_name)
+                      manifest_content = (
+                          "GH Jobs YouTube Download\n"
+                          "========================\n"
+                          "Job ID: {}\n"
+                          "Original URL: {}\n"
+                          "Video ID: {}\n"
+                          "Original filename: {}\n"
+                          "Renamed to: {}\n"
+                          "File size: {} bytes ({})\n"
+                          "Downloaded at: {}\n"
+                          "Mode: youtube\n"
+                      ).format(JOB_ID, target_url, video_id or "unknown", original_name, knl_name, file_size, gib(file_size), datetime.now(timezone.utc).isoformat())
+                      zf.writestr("download_info.txt", manifest_content)
+                  log("[youtube] created ZIP:", zip_name)
+                  knl_path.unlink()
+
+                  mmm_name = Path(original_name).stem + ".MMM"
+                  mmm_path = OUT / mmm_name
+                  zip_path.rename(mmm_path)
+                  log("[youtube] renamed ZIP to MMM:", mmm_name)
+
+                  return True, {
+                      "mode": "youtube",
+                      "url": target_url,
+                      "video_id": video_id,
+                      "original_filename": original_name,
+                      "mmm_filename": mmm_name,
+                      "bytes": file_size,
+                  }, None
+
+              except Exception as exc:
+                  log("[youtube] FATAL ERROR:", exc)
+                  log("[youtube] traceback:", traceback.format_exc())
+                  return False, None, "YouTube mode crashed: {}".format(exc)
+
+          # ============================================================
+          # לוגיקת הורדת page / mirror / file (מהגרסה שעובדת)
+          # ============================================================
+          def download_regular_one(target_url, mode):
+              specs = {}
+              try:
+                  import subprocess
+                  mem = subprocess.check_output(["free", "-b"], text=True)
+                  for line in mem.splitlines():
+                      if line.startswith("Mem:"):
+                          specs["ram_total"] = int(line.split()[1])
+                          specs["ram_available"] = int(line.split()[6])
+              except Exception:
+                  pass
+              try:
+                  st = os.statvfs(".")
+                  specs["disk_free"] = st.f_bavail * st.f_frsize
+              except Exception:
+                  pass
+
+              log("[runner] ram total:", gib(specs.get("ram_total", 0)),
+                  "| ram free:", gib(specs.get("ram_available", 0)),
+                  "| disk free:", gib(specs.get("disk_free", 0)))
+
+              robots_ok = robots_verdict(target_url)
+
+              req_headers = {"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"}
+              is_part = bool(BYTE_START or BYTE_END)
+              if is_part:
+                  if BYTE_START and BYTE_END:
+                      req_headers["Range"] = "bytes={}-{}".format(BYTE_START, BYTE_END)
+                  elif BYTE_START:
+                      req_headers["Range"] = "bytes={}-".format(BYTE_START)
+                  log("ranged request:", req_headers.get("Range"))
+
+              proxies = None
+              if KAN_PROXY_URL and (USE_ISRAELI_PROXY or any(d in target_url for d in ("kan.org.il", "mako.co.il"))):
+                  proxies = {"http": KAN_PROXY_URL, "https": KAN_PROXY_URL}
+                  log("[proxy] משתמש בפרוקסי ישראלי עבור: {}".format(target_url))
+
+              try:
+                  response = requests.get(
+                      target_url,
+                      headers=req_headers,
+                      timeout=(30, 120),
+                      allow_redirects=True,
+                      stream=True,
+                      proxies=proxies,
+                  )
+              except requests.RequestException as exc:
+                  return False, None, "request failed: {}".format(exc)
+
+              log("status:", response.status_code)
+              log("final url:", response.url)
+              log("content-type:", response.headers.get("content-type"))
+              if is_part:
+                  log("content-range:", response.headers.get("content-range"))
+
+              if response.status_code >= 400:
+                  response.close()
+                  return False, None, "server returned HTTP {}".format(response.status_code)
+
+              if is_part and response.status_code != 206:
+                  response.close()
+                  return False, None, "server does not support ranged downloads (expected HTTP 206, got {})".format(
+                      response.status_code)
+
+              declared = int(response.headers.get("content-length") or 0)
+              if declared:
+                  log("declared size:", gib(declared))
+
+              saved = []
+              content_bytes = 0
+
+              if mode == "file":
+                  if declared > MAX_FILE_BYTES:
+                      response.close()
+                      return False, None, "file is {}, over the {} ceiling".format(
+                          gib(declared), gib(MAX_FILE_BYTES))
+
+                  need = (declared or MAX_FILE_BYTES) * 2
+                  free = specs.get("disk_free", 0)
+                  if free and need > free:
+                      response.close()
+                      return False, None, "not enough disk for a {} file: needs about {} "
+                      "(file plus zip) and the runner has {}".format(
+                          gib(declared or MAX_FILE_BYTES), gib(need), gib(free))
+
+                  filename = safe_name(
+                      PART_NAME or Path(urlparse(response.url).path).name or "download.bin")
+                  target = OUT / filename
+                  written = 0
+                  try:
+                      with open(target, "wb") as fh:
+                          for chunk in response.iter_content(CHUNK):
+                              if not chunk:
+                                  continue
+                              written += len(chunk)
+                              fh.write(chunk)
+                              if written % (64 * CHUNK) < CHUNK:
+                                  log("  downloaded", gib(written))
+                  except requests.RequestException as exc:
+                      return False, None, "download interrupted at {}: {}".format(gib(written), exc)
+
+                  if is_part and BYTE_START and BYTE_END:
+                      expected = int(BYTE_END) - int(BYTE_START) + 1
+                      if written != expected:
+                          return False, None, "part size mismatch: got {} bytes, expected {}".format(
+                              written, expected)
+
+                  log("saved:", filename, gib(written))
+                  saved.append(filename)
+                  content_bytes = written
+                  response.close()
+                  return True, {
+                      "mode": mode,
+                      "url": target_url,
+                      "filename": filename,
+                      "bytes": written,
+                  }, None
+
+              else:  # page / mirror
+                  if declared > MAX_PAGE_BYTES:
+                      response.close()
+                      return False, None, "page is {}, over the {} ceiling".format(
+                          gib(declared), gib(MAX_PAGE_BYTES))
+
+                  buffer = bytearray()
+                  try:
+                      for chunk in response.iter_content(CHUNK):
+                          if chunk:
+                              buffer += chunk
+                  except requests.RequestException as exc:
+                      return False, None, "download interrupted: {}".format(exc)
+                  response.close()
+                  content_bytes = len(buffer)
+                  log("bytes:", content_bytes)
+
+                  (OUT / "page.html").write_bytes(bytes(buffer))
+                  saved = ["page.html"]
+
+                  soup = BeautifulSoup(bytes(buffer), "lxml")
+                  for tag in soup(["script", "style", "noscript"]):
+                      tag.decompose()
+
+                  (OUT / "text.txt").write_text(
+                      soup.get_text("\n", strip=True), encoding="utf-8")
+                  saved.append("text.txt")
+
+                  links = sorted({urljoin(response.url, a["href"])
+                                  for a in soup.find_all("a", href=True)})
+                  (OUT / "links.json").write_text(
+                      json.dumps(links, ensure_ascii=False, indent=2))
+                  saved.append("links.json")
+
+                  headings = [h.get_text(" ", strip=True)
+                              for h in soup.find_all(["h1", "h2", "h3"])]
+                  (OUT / "headings.json").write_text(
+                      json.dumps(headings, ensure_ascii=False, indent=2))
+                  saved.append("headings.json")
+
+                  if mode == "mirror":
+                      msoup = BeautifulSoup(bytes(buffer), "lxml")
+                      refs = []
+                      for tag, attr in (("img", "src"), ("script", "src"),
+                                        ("source", "src"), ("video", "poster")):
+                          for node in msoup.find_all(tag):
+                              if node.get(attr):
+                                  refs.append((node, attr, urljoin(response.url, node[attr])))
+                      for node in msoup.find_all("link", href=True):
+                          rel = node.get("rel") or []
+                          if isinstance(rel, str):
+                              rel = [rel]
+                          if any(r in ("stylesheet", "icon", "apple-touch-icon")
+                                 for r in rel):
+                              refs.append((node, "href", urljoin(response.url, node["href"])))
+                      for node in msoup.find_all(srcset=True):
+                          first = node["srcset"].split(",")[0].strip().split(" ")[0]
+                          if first:
+                              refs.append((node, "srcset",
+                                           urljoin(response.url, first)))
+
+                      refs = [r for r in refs if r[2].startswith(("http://", "https://"))]
+                      log("assets referenced:", len(refs))
+
+                      assets_dir = OUT / "assets"
+                      assets_dir.mkdir(exist_ok=True)
+                      budget = MAX_ASSET_BYTES
+                      kept = 0
+                      rewritten = 0
+
+                      for index, (node, attr, src) in enumerate(refs):
+                          if budget <= 0:
+                              log("[mirror] byte budget reached, stopping")
+                              break
+                          try:
+                              asset = requests.get(
+                                  src, headers={"User-Agent": UA}, timeout=30,
+                                  proxies=proxies,
+                              )
+                              if asset.status_code != 200 or not asset.content:
+                                  continue
+                              if len(asset.content) > budget:
+                                  log("[mirror] skipping oversized", src)
+                                  continue
+                              name = safe_name(
+                                  Path(urlparse(src).path).name
+                                  or "asset-{:04d}".format(index))
+                              target = assets_dir / name
+                              counter = 1
+                              while target.exists():
+                                  target = assets_dir / "{}_{}".format(name, counter)
+                                  counter += 1
+                              target.write_bytes(asset.content)
+                              budget -= len(asset.content)
+                              kept += 1
+
+                              local = "assets/" + target.name
+                              if attr == "srcset":
+                                  picked = []
+                                  for candidate in src.split(","):
+                                      parts = candidate.strip().split()
+                                      if not parts:
+                                          continue
+                                      parts[0] = local
+                                      picked.append(" ".join(parts))
+                                  node[attr] = ", ".join(picked)
+                              else:
+                                  node[attr] = local
+                              rewritten += 1
+                          except Exception as exc:
+                              log("[mirror] failed", src, exc)
+
+                      (OUT / "page.html").write_text(
+                          str(msoup), encoding="utf-8")
+                      log("mirror saved", kept, "assets,",
+                          "rewrote", rewritten, "references")
+                      saved.append("assets")
+
+                  return True, {
+                      "mode": mode,
+                      "url": target_url,
+                      "final_url": response.url,
+                      "status_code": response.status_code,
+                      "bytes": content_bytes,
+                      "robots_allows_fetch": robots_ok,
+                      "files": saved,
+                  }, None
+
+          # ============================================================
+          # לולאה ראשית על ה-URLs
+          # ============================================================
+          results = {"success": [], "failed": []}
+          total_bytes = 0
+
+          if MODE == "youtube":
+              # לולאה על כל ה-URLs עם דיווח על הצלחה חלקית
+              for target_url in urls:
+                  log("=" * 60)
+                  log("Processing URL:", target_url)
+                  ok, info, err = download_youtube_one(target_url)
+                  if ok:
+                      results["success"].append({
+                          "url": target_url,
+                          "info": info,
+                      })
+                      if info and "bytes" in info:
+                          total_bytes += info["bytes"]
+                      log("SUCCESS:", target_url)
+                  else:
+                      results["failed"].append({
+                          "url": target_url,
+                          "error": err,
+                      })
+                      log("FAILED:", target_url, "-", err)
+          else:
+              # page / mirror / file / gdrive - רץ על URL אחד בלבד
+              target_url = urls[0]
+              log("=" * 60)
+              log("Processing URL:", target_url)
+
+              if MODE == "gdrive":
+                  try:
+                      import gdown
+                      drive_dir = OUT / "drive"
+                      drive_dir.mkdir(exist_ok=True)
+                      opts = {"quiet": False, "use_cookies": False,
+                              "user_agent": UA, "retries": 3, "timeout": 120}
+                      # שם הקובץ ייגזר מזהות הקובץ בדרייב (ולא מ־"uc" בנתיב)
+                      m_id = re.search(r'/file/d/([a-zA-Z0-9_-]+)', target_url)
+                      if not m_id:
+                          m_id = re.search(r'[?&]id=([a-zA-Z0-9_-]+)', target_url)
+                      gdrive_id = m_id.group(1) if m_id else None
+                      dl_output = str(drive_dir / gdrive_id) if gdrive_id else str(drive_dir)
+                      authed = bool(GDRIVE_CLIENT_ID and GDRIVE_CLIENT_SECRET)
+                      if authed:
+                          os.environ["GDRIVE_CLIENT_ID"] = GDRIVE_CLIENT_ID
+                          os.environ["GDRIVE_CLIENT_SECRET"] = GDRIVE_CLIENT_SECRET
+                          log("[gdrive] using OAuth credentials")
+                      else:
+                          log("[gdrive] no OAuth credentials, links must be public")
+
+                      folder_ok = False
+                      try:
+                          gdown.download_folder(url=target_url, output=str(drive_dir), **opts)
+                          folder_ok = True
+                      except Exception as exc:
+                          log("[gdrive] not a folder ({}), trying a single file".format(
+                              type(exc).__name__))
+                      if not folder_ok:
+                          try:
+                              gdown.download(url=target_url, output=dl_output, **opts)
+                          except Exception as inner:
+                              log("[gdrive] download failed:", repr(inner))
+                              bail("gdown could not download this link: {}".format(inner),
+                                   authenticated=authed)
+
+                      files = sorted(p for p in drive_dir.rglob("*") if p.is_file())
+                      if not files:
+                          bail("gdown downloaded nothing. If the file is not shared with "
+                               "'anyone with the link', set GDRIVE_CLIENT_ID and "
+                               "GDRIVE_CLIENT_SECRET.")
+
+                      total = sum(p.stat().st_size for p in files)
+                      log("[gdrive] downloaded", len(files), "files,", total, "bytes")
+                      results["success"].append({
+                          "url": target_url,
+                          "info": {
+                              "mode": "gdrive",
+                              "url": target_url,
+                              "authenticated": bool(GDRIVE_CLIENT_ID),
+                              "file_count": len(files),
+                              "bytes": total,
+                              "files": [str(p.relative_to(drive_dir)).replace("\\", "/")
+                                        for p in files],
+                          },
+                      })
+                      total_bytes += total
+                      log("SUCCESS:", target_url)
+                  except Exception as exc:
+                      results["failed"].append({
+                          "url": target_url,
+                          "error": str(exc),
+                      })
+                      log("FAILED:", target_url, "-", str(exc))
+              else:
+                  ok, info, err = download_regular_one(target_url, MODE)
+                  if ok:
+                      results["success"].append({
+                          "url": target_url,
+                          "info": info,
+                      })
+                      if info and "bytes" in info:
+                          total_bytes += info["bytes"]
+                      log("SUCCESS:", target_url)
+                  else:
+                      results["failed"].append({
+                          "url": target_url,
+                          "error": err,
+                      })
+                      log("FAILED:", target_url, "-", err)
+
+          log("=" * 60)
+          log("Summary: {} succeeded, {} failed out of {} total".format(
+              len(results["success"]), len(results["failed"]), len(urls)))
+
+          # קביעת קוד יציאה: הצלחה אם לפחות אחד הצליח, כישלון אם הכל נכשל
+          exit_code = 0 if results["success"] else 1
+
+          manifest({
+              "job_id": JOB_ID,
+              "mode": MODE,
+              "urls": urls,
+              "total_urls": len(urls),
+              "succeeded": len(results["success"]),
+              "failed": len(results["failed"]),
+              "total_bytes": total_bytes,
+              "success": results["success"],
+              "failure": results["failed"],
+              "partial_success": bool(results["success"] and results["failed"]),
+              "fetched_at": datetime.now(timezone.utc).isoformat(),
+              "publish_release": PUBLISH_RELEASE,
+              "exit_code": exit_code,
+          })
+
+          log("done")
+          sys.exit(exit_code)
+
+          PYEOF
+          set +e
+          python -u fetch_job.py
+          code=$?
+          set -e
+          echo "fetcher exit code: $code"
+
+          if [ ! -f output/_manifest.json ]; then
+            echo "no manifest was written, recording the failure"
+            printf '{\n  "error": "fetcher exited with code %s before writing a manifest"\n}\n' \
+              "$code" > output/_manifest.json
+          fi
+          cat output/_manifest.json
+
+      - name: Package result
+        run: |
+          set -e
+          ASSET_BASE="$(python3 - <<'PY'
+          import os, re
+          from urllib.parse import urlparse
+          u = os.environ.get("TARGET_URL", "")
+          mode = os.environ.get("JOB_MODE", "")
+          p = urlparse(u)
+          name = None
+          if mode == "gdrive":
+              m = re.search(r'/file/d/([a-zA-Z0-9_-]+)', u) or re.search(r'[?&]id=([a-zA-Z0-9_-]+)', u)
+              if m:
+                  name = m.group(1)
+          if not name:
+              name = os.path.basename(p.path) or p.netloc or "download"
+          name = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("_") or "download"
+          print(name)
+          PY
+          )"
+          mkdir -p dist
+          if [ -n "${PART_INDEX:-}" ]; then
+            ASSET="${ASSET_BASE}-part$(printf '%04d' "$PART_INDEX").zip"
+            ( cd output && zip -r -q "../dist/${ASSET}" . )
+            SIZE=$(stat -c %s "dist/${ASSET}")
+            echo "asset: ${ASSET} (${SIZE} bytes)"
+            if [ "$SIZE" -gt 2147483648 ]; then
+              echo "::error::Part is larger than 2GiB. Reduce part size."
+              exit 1
+            fi
+            MMM_ASSET="${ASSET%.zip}.MMM"
+            mv "dist/${ASSET}" "dist/${MMM_ASSET}"
+            echo "MMM_ASSET=${MMM_ASSET}" >> "$GITHUB_ENV"
+            echo "ASSET_KIND=single" >> "$GITHUB_ENV"
+          elif [ "${SPLIT_MODE:-}" = "1" ] || [ "${SPLIT_MODE:-}" = "true" ]; then
+            ASSET="${ASSET_BASE}.zip"
+            ( cd output && zip -r -q "../dist/${ASSET}" . )
+            SIZE=$(stat -c %s "dist/${ASSET}")
+            echo "asset: ${ASSET} (${SIZE} bytes)"
+            SPLIT_MB="${SPLIT_MB:-1900}"
+            if ! [[ "$SPLIT_MB" =~ ^[0-9]+$ ]]; then SPLIT_MB=1900; fi
+            if [ "$SPLIT_MB" -lt 50 ]; then SPLIT_MB=50; fi
+            if [ "$SPLIT_MB" -gt 1900 ]; then SPLIT_MB=1900; fi
+            if [ "$SIZE" -le 2147483648 ]; then
+              MMM_ASSET="${ASSET%.zip}.MMM"
+              mv "dist/${ASSET}" "dist/${MMM_ASSET}"
+              echo "MMM_ASSET=${MMM_ASSET}" >> "$GITHUB_ENV"
+              echo "ASSET_KIND=single" >> "$GITHUB_ENV"
+            else
+              split -b "${SPLIT_MB}m" -d -a 4 "dist/${ASSET}" "dist/${ASSET_BASE}.zip.part"
+              rm -f "dist/${ASSET}"
+              i=0
+              for f in dist/${ASSET_BASE}.zip.part*; do
+                [ -f "$f" ] || continue
+                ext=$(printf '%04d' "$i")
+                out="dist/${ASSET_BASE}.zip.part${ext}.MMM"
+                mv "$f" "$out"
+                sz=$(stat -c %s "$out")
+                echo "split asset: ${out} (${sz} bytes)"
+                if [ "$sz" -gt 2147483648 ]; then
+                  echo "::error::Split part is still larger than 2GiB"
+                  exit 1
+                fi
+                i=$((i+1))
+              done
+              echo "ASSET_KIND=multi" >> "$GITHUB_ENV"
+              echo "ASSET_GLOB=dist/${ASSET_BASE}.zip.part*.MMM" >> "$GITHUB_ENV"
+              echo "PART_COUNT=$i" >> "$GITHUB_ENV"
+            fi
+          else
+            ASSET="${ASSET_BASE}.zip"
+            ( cd output && zip -r -q "../dist/${ASSET}" . )
+            SIZE=$(stat -c %s "dist/${ASSET}")
+            echo "asset: ${ASSET} (${SIZE} bytes)"
+            if [ "$SIZE" -gt 2147483648 ]; then
+              # Auto-split as safety net (e.g. Drive/file >2GB without explicit split mode)
+              echo "Asset >2GiB; auto-splitting into parts..."
+              SPLIT_MB="${SPLIT_MB:-1900}"
+              if ! [[ "$SPLIT_MB" =~ ^[0-9]+$ ]]; then SPLIT_MB=1900; fi
+              if [ "$SPLIT_MB" -lt 50 ]; then SPLIT_MB=50; fi
+              if [ "$SPLIT_MB" -gt 1900 ]; then SPLIT_MB=1900; fi
+              split -b "${SPLIT_MB}m" -d -a 4 "dist/${ASSET}" "dist/${ASSET_BASE}.zip.part"
+              rm -f "dist/${ASSET}"
+              i=0
+              for f in dist/${ASSET_BASE}.zip.part*; do
+                [ -f "$f" ] || continue
+                ext=$(printf '%04d' "$i")
+                out="dist/${ASSET_BASE}.zip.part${ext}.MMM"
+                mv "$f" "$out"
+                sz=$(stat -c %s "$out")
+                echo "split asset: ${out} (${sz} bytes)"
+                if [ "$sz" -gt 2147483648 ]; then
+                  echo "::error::Split part is still larger than 2GiB"
+                  exit 1
+                fi
+                i=$((i+1))
+              done
+              echo "ASSET_KIND=multi" >> "$GITHUB_ENV"
+              echo "ASSET_GLOB=dist/${ASSET_BASE}.zip.part*.MMM" >> "$GITHUB_ENV"
+              echo "PART_COUNT=$i" >> "$GITHUB_ENV"
+            else
+              MMM_ASSET="${ASSET%.zip}.MMM"
+              mv "dist/${ASSET}" "dist/${MMM_ASSET}"
+              echo "MMM_ASSET=${MMM_ASSET}" >> "$GITHUB_ENV"
+              echo "ASSET_KIND=single" >> "$GITHUB_ENV"
+            fi
+          fi
+
+      - name: Publish release (single asset)
+        if: ${{ env.PUBLISH_RELEASE == 'true' && env.ASSET_KIND != 'multi' }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: gh-job-${{ inputs.job_id }}
+          name: ${{ inputs.release_name || format('gh-job-{0}', inputs.job_id) }}
+          draft: false
+          prerelease: false
+          files: dist/${{ env.MMM_ASSET }}
+          generate_release_notes: false
+          body: |
+            **GH Job Download**
+
+            - **Job ID**: ${{ inputs.job_id }}
+            - **Mode**: ${{ inputs.job_mode }}
+            - **URL**: ${{ inputs.target_url }}
+            - **Created**: ${{ github.event.repository.updated_at }}
+
+            This release was created automatically by GH Jobs. Click the asset below to download.
+            The file has .MMM extension - rename to .zip after download.
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish release (split assets)
+        if: ${{ env.PUBLISH_RELEASE == 'true' && env.ASSET_KIND == 'multi' }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: gh-job-${{ inputs.job_id }}
+          name: ${{ inputs.release_name || format('gh-job-{0}', inputs.job_id) }}
+          draft: false
+          prerelease: false
+          files: ${{ env.ASSET_GLOB }}
+          generate_release_notes: false
+          body: |
+            **GH Job Download (split)**
+
+            - **Job ID**: ${{ inputs.job_id }}
+            - **Mode**: ${{ inputs.job_mode }}
+            - **URL**: ${{ inputs.target_url }}
+            - **Parts**: ${{ env.PART_COUNT }}
+            - **Created**: ${{ github.event.repository.updated_at }}
+
+            This release was created automatically by GH Jobs.
+            Assets were split to bypass the 2GB per-asset limit. The app downloads and merges them automatically.
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Upload Artifact (fallback when release publishing disabled)
+        if: ${{ env.PUBLISH_RELEASE != 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: result-${{ inputs.job_id }}
+          path: output/
+          retention-days: 1
+          compression-level: ${{ env.COMPRESSION_LEVEL }}
+          if-no-files-found: warn
